@@ -46,15 +46,66 @@ WATCHING=0
 trap 'if (( WATCHING )); then print -r -- "TELA-TESTE|off"; echo "parei de vigiar — o jogo continua aberto"; exit 0; fi
       echo "cancelado — encerrando a garrafa $PREFIX_NAME"; WINEPREFIX="$BOTTLE" "$WINESERVER" -k 2>/dev/null; exit 143' TERM INT
 
+# Electron (launchers, apps em Chromium) no Wine: o sandbox não funciona e o processo de GPU do
+# Chromium cai com 0xC0000005 (visto no BRASILIS Launcher: travava ao aplicar o download do jogo).
+# Desenhar por software resolve. Guarda no perfil do programa para as próximas aberturas; um ZOG_ARGS
+# escolhido à mão é respeitado, só a linha automática antiga (só --no-sandbox) é atualizada.
+ELECTRON_ARGS="--no-sandbox --disable-gpu --disable-gpu-compositing"
+electron_profile() {
+  local f="$PROFILES/app-$PREFIX_NAME.env"
+  if grep -q '^ZOG_ARGS="--no-sandbox"   # Electron no Wine' "$f" 2>/dev/null; then
+    sed -i '' '/^ZOG_ARGS="--no-sandbox"   # Electron no Wine/d' "$f"
+  fi
+  grep -q '^ZOG_ARGS=' "$f" 2>/dev/null || \
+    print -r -- "ZOG_ARGS=\"$ELECTRON_ARGS\"   # Electron no Wine: sem sandbox e sem GPU do Chromium" >> "$f"
+  ZOG_ARGS="$(sed -n 's/^ZOG_ARGS="\([^"]*\)".*/\1/p' "$f" | tail -1)"
+  echo "Electron detectado: abre com $ZOG_ARGS"
+}
+
 # Depois que um instalador termina: olha os .exe novos e instala o que eles importam.
+# -cnewer (e não -newer): instaladores como o NSIS mantêm a data de modificação original dos
+# arquivos, então só a data de criação no disco diz o que acabou de ser instalado.
+# Launcher que cai no Wine mas só passa um "bilhete" ao jogo: o app abre o jogo direto, fazendo o mesmo
+# que o launcher faz. Ligado por ZOG_ABRIR_DIRETO=<nome> no perfil do programa (função direct_<nome>).
+# BRASILIS Launcher 1.0.15 (Electron): cai com 0xe0000008 ao chegar em "pronto para jogar" (ANGLE/D3D11
+# no Wine), com ou sem GPU. Ele grava 32 bytes aleatórios em hex em <jogo>\.launcher\ticket e abre o
+# BRASILIS.exe, na pasta do jogo, com o mesmo código em BRASILIS_TICKET; o jogo confere e apaga o arquivo.
+# Sem o bilhete o jogo chama o launcher e fecha. Atualizações do jogo continuam sendo pelo instalador.
+# Vídeo fixo em Vulkan (como a opção "Vulkan" do launcher): no Automático, numa placa integrada o jogo se
+# reabre em Direct3D 11 pelo ANGLE, que no Wine abre a janela e fica escura. O Vulkan vai pelo MoltenVK.
+direct_brasilis() {
+  local game="$BOTTLE/drive_c/Program Files/BRASILIS/game" ticket roaming
+  [[ -f "$game/BRASILIS.exe" ]] || return 1
+  roaming=( "$BOTTLE"/drive_c/users/*/AppData/Roaming/BRASILIS(N/) )
+  ticket=$(openssl rand -hex 32) || return 1
+  mkdir -p "$game/.launcher" && print -rn -- "$ticket" > "$game/.launcher/ticket" || return 1
+  echo "abrindo o BRASILIS direto (o launcher dele cai no Wine)"
+  ( cd "$game" || exit 1
+    export BRASILIS_TICKET="$ticket" BRASILIS_RENDERER=vulkan BRASILIS_LAUNCHER_VERSION=1.0.15
+    export BRASILIS_INSTALL_ID="$(cat "${roaming[1]:-/nada}/install-id" 2>/dev/null)"
+    wine_run 0 BRASILIS.exe --rendering-driver vulkan )
+}
+direct_profile() {
+  local f="$PROFILES/app-$PREFIX_NAME.env"
+  mkdir -p "$PROFILES"
+  grep -q "^ZOG_ABRIR_DIRETO=$1" "$f" 2>/dev/null || \
+    print -r -- "ZOG_ABRIR_DIRETO=$1   # o launcher cai no Wine: o app abre o jogo direto" >> "$f"
+  echo "launcher conhecido ($1): o app vai abrir o jogo direto"
+}
 post_install_scan() {
-  local marker="$1" exes deps
+  local marker="$1" exes deps e
   exes=("${(@f)$(find "$BOTTLE/drive_c/Program Files" "$BOTTLE/drive_c/Program Files (x86)" \
-                 "$BOTTLE/drive_c/users" -iname '*.exe' -newer "$marker" -size +20k 2>/dev/null \
-                 | grep -viE 'unins|uninst|setup|update|crash|helper' | head -60)}")
+                 "$BOTTLE/drive_c/users" -iname '*.exe' -cnewer "$marker" -size +20k 2>/dev/null \
+                 | grep -viE 'unins|uninst|setup|update|crash|helper|elevate' | head -60)}")
   (( ${#exes} )) && [[ -n "${exes[1]}" ]] || { echo "nenhum programa novo para analisar"; return 0; }
   deps=$("$PEINSPECT" --deps "${exes[@]}" 2>/dev/null)
   echo "programa instalado analisado (${#exes} executáveis): pré-requisitos = ${deps:-nenhum}"
+  for e in "${exes[@]}"; do
+    "$PEINSPECT" "$e" 2>/dev/null | grep -q '^flags=.*electron' && { electron_profile; break; }
+  done
+  for e in "${exes[@]}"; do
+    [[ "${e:t:l}" == "brasilis launcher.exe" ]] && { direct_profile brasilis; break; }
+  done
   [[ -n "$deps" ]] && provision_queue ${(s:,:)deps}
   return 0
 }
@@ -152,11 +203,7 @@ case "$cmd" in
     [[ -n "$DEPS" ]] && WANT+=(${(s:,:)DEPS})
     (( ${#WANT} )) && provision_queue ${(u)WANT}
     # Electron/WebView2: guarda as flags no perfil do programa para as próximas aberturas
-    if [[ "$FLAGS" == *electron* ]]; then
-      grep -q '^ZOG_ARGS=' "$PROFILES/app-$PREFIX_NAME.env" 2>/dev/null || \
-        print -r -- 'ZOG_ARGS="--no-sandbox"   # Electron no Wine: o sandbox do Chromium não funciona' >> "$PROFILES/app-$PREFIX_NAME.env"
-      ZOG_ARGS="--no-sandbox"
-    fi
+    [[ "$FLAGS" == *electron* ]] && electron_profile
     cd "${FILE:h}"
     MARKER="$BOTTLE/.zog/antes-da-instalacao"; touch "$MARKER"
     if [[ -n "$KIND" ]]; then
@@ -205,6 +252,10 @@ case "$cmd" in
     load_profile "app-$PREFIX_NAME" >/dev/null 2>&1
     apply_display; set_renderer; newlog "app-$PREFIX_NAME"
     echo "abrindo $NAME..."
+    if [[ -n "${ZOG_ABRIR_DIRETO:-}" ]] && (( $+functions[direct_$ZOG_ABRIR_DIRETO] )); then
+      "direct_$ZOG_ABRIR_DIRETO" && exit 0
+      echo "não deu para abrir o jogo direto — abrindo o programa pelo atalho"
+    fi
     wine_run 0 start /unix "$LNK" ${=ZOG_ARGS:-} ;;
   garrafas)       need_data; list_prefixes ;;
   rosetta)        rosetta_ok && echo sim || echo nao ;;
