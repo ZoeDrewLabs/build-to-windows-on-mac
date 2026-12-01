@@ -65,6 +65,33 @@ electron_profile() {
 # Depois que um instalador termina: olha os .exe novos e instala o que eles importam.
 # -cnewer (e não -newer): instaladores como o NSIS mantêm a data de modificação original dos
 # arquivos, então só a data de criação no disco diz o que acabou de ser instalado.
+# Launcher que cai no Wine mas só passa um "bilhete" ao jogo: o app abre o jogo direto, fazendo o mesmo
+# que o launcher faz. Ligado por ZOG_ABRIR_DIRETO=<nome> no perfil do programa (função direct_<nome>).
+# BRASILIS Launcher 1.0.15 (Electron): cai com 0xe0000008 ao chegar em "pronto para jogar" (ANGLE/D3D11
+# no Wine), com ou sem GPU. Ele grava 32 bytes aleatórios em hex em <jogo>\.launcher\ticket e abre o
+# BRASILIS.exe, na pasta do jogo, com o mesmo código em BRASILIS_TICKET; o jogo confere e apaga o arquivo.
+# Sem o bilhete o jogo chama o launcher e fecha. Atualizações do jogo continuam sendo pelo instalador.
+# Vídeo fixo em Vulkan (como a opção "Vulkan" do launcher): no Automático, numa placa integrada o jogo se
+# reabre em Direct3D 11 pelo ANGLE, que no Wine abre a janela e fica escura. O Vulkan vai pelo MoltenVK.
+direct_brasilis() {
+  local game="$BOTTLE/drive_c/Program Files/BRASILIS/game" ticket roaming
+  [[ -f "$game/BRASILIS.exe" ]] || return 1
+  roaming=( "$BOTTLE"/drive_c/users/*/AppData/Roaming/BRASILIS(N/) )
+  ticket=$(openssl rand -hex 32) || return 1
+  mkdir -p "$game/.launcher" && print -rn -- "$ticket" > "$game/.launcher/ticket" || return 1
+  echo "abrindo o BRASILIS direto (o launcher dele cai no Wine)"
+  ( cd "$game" || exit 1
+    export BRASILIS_TICKET="$ticket" BRASILIS_RENDERER=vulkan BRASILIS_LAUNCHER_VERSION=1.0.15
+    export BRASILIS_INSTALL_ID="$(cat "${roaming[1]:-/nada}/install-id" 2>/dev/null)"
+    wine_run 0 BRASILIS.exe --rendering-driver vulkan )
+}
+direct_profile() {
+  local f="$PROFILES/app-$PREFIX_NAME.env"
+  mkdir -p "$PROFILES"
+  grep -q "^ZOG_ABRIR_DIRETO=$1" "$f" 2>/dev/null || \
+    print -r -- "ZOG_ABRIR_DIRETO=$1   # o launcher cai no Wine: o app abre o jogo direto" >> "$f"
+  echo "launcher conhecido ($1): o app vai abrir o jogo direto"
+}
 post_install_scan() {
   local marker="$1" exes deps e
   exes=("${(@f)$(find "$BOTTLE/drive_c/Program Files" "$BOTTLE/drive_c/Program Files (x86)" \
@@ -75,6 +102,9 @@ post_install_scan() {
   echo "programa instalado analisado (${#exes} executáveis): pré-requisitos = ${deps:-nenhum}"
   for e in "${exes[@]}"; do
     "$PEINSPECT" "$e" 2>/dev/null | grep -q '^flags=.*electron' && { electron_profile; break; }
+  done
+  for e in "${exes[@]}"; do
+    [[ "${e:t:l}" == "brasilis launcher.exe" ]] && { direct_profile brasilis; break; }
   done
   [[ -n "$deps" ]] && provision_queue ${(s:,:)deps}
   return 0
@@ -222,6 +252,10 @@ case "$cmd" in
     load_profile "app-$PREFIX_NAME" >/dev/null 2>&1
     apply_display; set_renderer; newlog "app-$PREFIX_NAME"
     echo "abrindo $NAME..."
+    if [[ -n "${ZOG_ABRIR_DIRETO:-}" ]] && (( $+functions[direct_$ZOG_ABRIR_DIRETO] )); then
+      "direct_$ZOG_ABRIR_DIRETO" && exit 0
+      echo "não deu para abrir o jogo direto — abrindo o programa pelo atalho"
+    fi
     wine_run 0 start /unix "$LNK" ${=ZOG_ARGS:-} ;;
   garrafas)       need_data; list_prefixes ;;
   rosetta)        rosetta_ok && echo sim || echo nao ;;
